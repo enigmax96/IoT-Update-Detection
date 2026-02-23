@@ -1,0 +1,183 @@
+# Example experiment configuration. The values in this config are not optimal!
+
+#############################################################################################################################################
+##########################################                    EXPERIMENT & DATA                    ##########################################  
+#############################################################################################################################################
+
+experiment:
+  name: "test_run"                                    # run name, used in run folder naming
+  seed: 42                                            # global seed for reproducibility (Any Integer allowed)
+  output_root: "/home/max/data_bachelor/runs"         # base directory where run directories are created (Full Path or Relative Path to config) 
+  synthetic_fallback: false                           # if no train files found and synthetic_data.enabled = true, auto-generate synthetic data (Testing only)
+  runtime_analysis: true                              # enable runtime.jsonl logging under run_dir/metrics, currently not working in update_detection_mode
+
+data:# NOTE:                                          # NOTE: data.* is still required by the config loader even in update_detection-only mode.
+  train_dir: "/home/max/data_bachelor/datasets/302ff8ceb13e2e07f609/combine_all/train" # directory containing client-train files (Full Path or Relative Path to config) 
+  train_pattern: "*.parquet"                          # glob for train files (csv/csv.gz/parquet)
+  global_test_dir: "/home/max/data_bachelor/datasets/302ff8ceb13e2e07f609/combine_all/test" # directory containing global test files (Full Path or Relative Path to config) 
+  global_test_pattern: "*.parquet"                    # glob for global test files (csv/csv.gz/parquet)
+  stage_family_tests: false                           # set true to also stage per-family global_test_<family> files for diagnostics
+  label_column: "label"                               # column name for anomaly score/label (fractional allowed; binarized for metrics)
+  feature_columns: []                                 # optional explicit feature columns; [] => infer all but label and dropped anomaly.columns_to_drop (Ignored when loader=ml_stream)
+  shuffle: true                                       # shuffle before chunking a single file across clients (only if 1 file)
+  split_seed: 123                                     # seed for shuffling/chunking, per-client val split, and label-flip poisoning (Any Integer allowed)
+  loader: "pandas"                                    # pandas (default) or "ml_stream" for ML-like pyarrow streaming/interleaving
+
+synthetic_data:
+  enabled: true                                       # allow synthetic fallback when train data missing (Only if experiment.synthetic_fallback = true)
+  num_devices: 4                                      # synthetic device count
+  samples_per_device: 500                             # rows per synthetic device
+  num_features: 128                                   # number of synthetic feature columns
+  class_balance: 0.5                                  # positive-class probability for synthetic labels (Allowed values: [0,1])
+
+#############################################################################################################################################
+##########################################                    FEDERATION & MODEL                    #########################################
+#############################################################################################################################################
+
+clients:
+  num_clients: 3                                      # number of FL clients to simulate
+  devices_per_client: "even_round_robin"              # assignment strategy for multiple train files, currently only "even_round_robin"
+  poison:
+    enabled: false                                    # enable label-flip poisoning on specified clients
+    client_ids: [2]                                   # which client ids get poisoned (0-indexed)
+    flip_ratio: 0.1                                   # fraction of that client's train labels to flip (0.1 Flip 10% of the labels)
+
+fl:
+  algorithm: "fedavg"                                 # currently only "fedavg"
+  rounds: 5                                           # total FL rounds
+  local_epochs: 1                                     # local epochs per round per client
+  batch_size: 64                                      # client dataloader batch size
+  lr: 0.001                                           # client learning rate
+  optimizer: "sgd"                                    # optimizer name: sgd (default) | adam
+  optimizer_params: { momentum: 0.9 }                 # optional optimizer params 
+                                                      # SGD keys: lr,momentum,dampening,weight_decay,nesterov,maximize,foreach,capturable
+                                                      # Adam keys: lr,betas,eps,weight_decay,amsgrad,foreach,maximize,capturable,differentiable,fused
+  proximal_mu: 0.0                                    # FedProx regularization strength; set > 0 to activate FedProx
+  server_optimizer:                                   # server-side optimizer for aggregation:
+    type: "fedavg"                                    # fedavg | fedavgm | fedadam
+    lr: 1.0                                           # server learning rate (used for fedavgm/fedadam)
+    momentum: 0.9                                     # fedavgm only 
+    beta1: 0.9                                        # fedadam only
+    beta2: 0.999                                      # fedadam only
+    eps: 1.0e-8                                       # fedadam only
+  grad_clip_norm: null                                # clip gradient norm per batch (null to disable)
+  scheduler:                                          # note: Currently reinitialized each round, not persistent across rounds
+    enabled: false                                    # enable LR scheduler for local training
+    type: "cosine"                                    # "cosine" or "step"
+    step_every_batch: false                           # when true, step scheduler each batch (ML-like); otherwise per local epoch
+    params:
+      T_max: 1                                        # cosine only: number of local epochs for one cycle (default: local_epochs)
+      eta_min: 0.0                                    # cosine only: minimum LR
+      step_size: 1                                    # step only: decay period in local epochs (default: local_epochs//2)
+      gamma: 0.1                                      # step only: LR multiplier per step
+
+model:
+  input_dim: 128                                      # expected feature dimension (auto-inferred at runtime after dropping columns)
+  ae_hidden_dims: [256, 128]                          # encoder/decoder hidden sizes
+  ae_latent_dim: 64                                   # latent bottleneck size
+  ae_dropout: 0.2                                     # dropout applied after each hidden layer (0 to disable)
+
+#############################################################################################################################################
+#########################################                  EVALUATION & DETECTION                     #######################################
+#############################################################################################################################################
+
+anomaly:
+  enabled: true                                       # run autoencoder-based anomaly detection
+  label_mode: "contains"                              # contains (binary labels) or percentage (use label_binarize_cutoff)
+  val_ratio: 0.1                                      # fraction of each client's train data reserved for validation/thresholding (Allowed: [0,1])
+  stratify_val_split: false                           # (only if data.loader = pandas) true, to make sure atleast one sample of each class is present in val split when possible
+  augment_val_from_test: false                        # (only if data.loader = pandas) when true, copy per-device samples from global test into client val splits 
+  augment_val_fraction: 0.1                           # (only if data.loader = pandas) fraction of each matched test file (per device) to copy into val; all malware families included (Allowed: [0,1])
+  threshold_from_global_test: true                    # derive thresholds from the staged global_test to mirror ML evaluator
+  threshold_split_ratio: 0.2                          # hold out this fraction of global_test for evaluation (0.0 = no holdout; 1.0 would leave no data to compute thresholds and is invalid)
+  threshold_split_per_device: false                   # when true, split global_test per device before thresholding (ML-like)
+  target_fpr: 0.01                                    # desired false positive rate on validation when choosing threshold (Allowed: [0,1])
+  label_binarize_cutoff: 0.0                          # (only if label_mode = "percentage") labels > cutoff treated as anomalies when computing metrics
+  columns_to_drop: ["deviceid", "flowid", "windowid"] # drop non-feature collumns
+
+early_stopping:
+  enabled: true                                       # toggle early stopping for FL rounds
+  track_best_if_disabled: true                        # still track and save best-by-monitor even when early stopping is disabled
+  monitor: "val_loss"                                 # metric to monitor: val_loss | auroc | aupr | tpr | fpr | precision | recall | f1 | accuracy | tp | fp | tn | fn
+  mode: "min"                                         # min | max
+  min_delta: 0.001                                    # minimum absolute improvement to reset patience
+  patience: 5                                         # rounds with no improvement before stopping (after min_rounds)
+  min_rounds: 10                                      # do not consider stopping before this many rounds; if fl.rounds < min_rounds, ES is disabled but logged
+  restore_best: true                                  # restore best global weights/threshold on stop and save to artifacts/global_best.pt
+
+comparison:                                           # must ne disabled in update_detection mode
+  enabled: true                                       # compare final-round metrics to ML results
+  baseline_dir: "/home/max/data_bachelor/ml_results"  # directory containing ML JSONs (base_0*.json)
+  baseline_slice_key: "all"                           # top-level key in ML JSON to use
+  baseline_scenario: "balanced"                       # scenario inside the slice (e.g., balanced/high_tpr/low_fpr)
+  threshold_variant: "balanced"                       # which FL threshold to compare against: balanced|high_tpr|low_fpr|target_fpr
+  per_family_eval: false                              # set true to compare per-family when per-family test files + baselines exist
+  use_family_thresholds: false                        # when per_family_eval=true, compute per-family thresholds instead of using a global one
+
+#############################################################################################################################################
+##########################################                    RUNTIME & OUTPOUT                    ##########################################
+#############################################################################################################################################
+
+orchestration:
+  server_port: 8080                                   # port for FL server within compose
+  resources:
+    cpu: "1.0"                                        # CPU quota hint per container - NOT IMPLEMENTED 
+    gpu: null                                         # GPU index/count (null => CPU-only) - NOT IMPLEMENTED
+  timeout_per_round_sec: 600                          # per-round timeout guard - NOT IMPLEMENTED
+
+artifacts:
+  save_global_every: 1                                # save global model every N rounds
+  save_clients_every: false                           # save client models every N rounds (false to disable) - NOT IMPLEMENTED
+
+#############################################################################################################################################
+##########################################                    UPDATE DETECTION                    ###########################################
+#############################################################################################################################################
+
+update_detection:
+  enabled: false                                      # enable update-detection after FL training 
+  rounds: 50                                          # detection rounds 
+  batches_per_round: 20                               # batches per detection round per active client 
+  batch_size: null                                    # override batch size for detection (null -> fl.batch_size)
+  threshold_variant: "balanced"                       # threshold name to use (balanced|high_tpr|low_fpr|target_fpr)
+  use_best_model: true                                # use best model/threshold from training
+  stop_policy: "continue_remaining"                   # behavior when a client finishes data ("continue_remaining" -> continue with the remaining clients |"stop_on_first_finished" -> serever stops detection for all clients)
+  min_active_clients: null                            # minimum active clients per device type to trigger GPT (null = disabled)
+  min_anomaly_rate: 0.0                               # minimum per-client anomaly rate to count client as anomalous (0.0 = any anomalies)
+  loop_if_exhausted: false                            # when true, restart normal data iterator instead of stopping on exhaustion
+  detection_only:
+    enabled: false                                    # skip training and run detection immediately (requires model_path and metrics_path or threshold_override)
+    model_path: null                                  # path to trained model (.pt) (Required if detection_only.enabled=true)
+    metrics_path: null                                # path to server.jsonl to read best threshold (Required if detection_only.enabled=true and threshold_override is null)
+    threshold_override: null                          # numeric threshold override (makes metrics_path optional)
+  data:
+    normal_dir: "/path/to/normal"                     # directory of normal traffic per-device files 
+    normal_pattern: "train-*.parquet"                 # glob for normal 
+    update_pattern: "test-*.parquet"                  # glob for update files 
+    label_column: "label"                             # label column for anomaly metrics (Default: data.label_column)
+    loader: "ml_stream"                               # pandas | ml_stream 
+  injection:
+    update_round: 20                                  # round index when update injection starts 
+    duration_rounds: 4                                # number of rounds to inject updates 
+    per_client_jitter_rounds: 1                       # +/- jitter for update start per client
+    update_ratio: 0.05                                # fraction of batches drawn from update stream during window (Allowed: [0,1])
+  time_mapping:
+    base_date: "2026-01-26"                           # base date for synthetic timestamps (ISO YYYY-MM-DD)
+    round_duration_sec: 60                            # seconds per detection round for timestamp synthesis (Default: 60; must be > 0)
+  gpt_lookup:
+    enabled: false                                    # enable GPT lookup based on per-device-type rolling average trigger
+    window_days: 7                                    # +/- days around first trigger date to search 
+    threshold_ratio: 0.30                             # trigger when rolling avg anomalous ratio >= this threshold (per device type)
+    window_rounds: 5                                  # rolling window size (in rounds) for GPT trigger evaluation
+    aggregation: "rolling_avg"                        # currently only supported option
+    trusted_sources:                                  # per device type list of trusted changelog sources for lookup
+      hue:
+        - "https://www.philips-hue.com/de-de/support/release-notes"
+      shelly:
+        - "https://example.com/shelly/changelog"
+  vendor_map:
+    "46":                                             # device id (must match filename device id)
+      vendor: "hue"                                   # vendor name 
+      update_date: "2025-01-26"                       # ISO date used as GPT lookup reference when anomalies are detected
+    "52":                                           
+      vendor: "shelly"                                  
+      update_date: "2025-04-29"                        

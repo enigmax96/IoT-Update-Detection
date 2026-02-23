@@ -1,0 +1,22 @@
+version: "3.9"
+
+# Placeholder template; will be programmatically materialized for each run
+# to set num_clients, ports, volumes, and entrypoints.
+services:
+  server:
+    image: pytorch/pytorch:latest
+    command: ["python", "/app/server.py", "--config", "/run/config.yaml"]
+    volumes:
+      - ../runs:/run
+      - ../src:/app
+    ports:
+      - "8080:8080"
+
+  client_0:
+    image: pytorch/pytorch:latest
+    command: ["python", "/app/client.py", "--config", "/run/config.yaml", "--client-id", "0"]
+    volumes:
+      - ../runs:/run
+      - ../src:/app
+    depends_on:
+      - server
